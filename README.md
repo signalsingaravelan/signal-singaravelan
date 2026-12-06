@@ -164,7 +164,7 @@ Nothing in this repo schedules runs automatically. Trigger `execute-trade.py` (o
 
 ## How a Run Works
 
-1. `strategy.get_signal()` computes one `Signal` (`BULLISH`, `BEARISH`, or `CLOSED`) from QQQ price/volume history — cached in S3, backfilled from Massive.com when stale. On `CLOSED` (non-trading day), no account is touched.
+1. `strategy.get_signal()` computes one `Signal` (`BULLISH`, `BEARISH`, or `CLOSED`) from QQQ price/volume history — cached in S3, backfilled from Massive.com when stale. On `CLOSED` (non-trading day), no account is touched. On `HALT`, no account is touched either: Massive.com failed, returned no data or was missing the latest session, or the stored history disagreed with it in a way that isn't a clean split (ERROR notification each run). A clean QQQ split is handled automatically: the stored history is backed up to `qqq-price-history.pre-split-YYYYMMDD.csv`, rescaled by the split ratio, and trading continues (WARNING notification).
 2. For every account with `enabled: true` in `accounts.yaml`, independently:
    - **Bullish**: fetch that account's buying power, split it across its configured tickers per their percentages (skipping any ticker whose share falls below Alpaca's minimum notional order size), and submit a dollar-denominated market buy for each.
    - **Bearish**: liquidate every open position in the account, regardless of whether it's part of the configured allocation — the goal is 100% cash.

@@ -8,6 +8,7 @@ class Signal(Enum):
     BULLISH = 1
     BEARISH = 2
     CLOSED = 3
+    HALT = 4  # Market data unavailable or unreliable - take no action
 
 
 class Severity(Enum):

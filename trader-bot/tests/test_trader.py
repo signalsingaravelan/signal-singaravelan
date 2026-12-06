@@ -42,6 +42,17 @@ def test_closed_signal_touches_no_accounts(trader):
     mock_client_cls.assert_not_called()
 
 
+def test_halt_signal_touches_no_accounts(trader):
+    trader.strategy.get_signal.return_value = Signal.HALT
+
+    with patch("algo_trader.core.trader.get_enabled_accounts") as mock_get_accounts, \
+         patch("algo_trader.core.trader.AlpacaClient") as mock_client_cls:
+        trader.execute_trade()
+
+    mock_get_accounts.assert_not_called()
+    mock_client_cls.assert_not_called()  # no trades and no performance report
+
+
 def test_bullish_signal_buys_per_account_allocation(trader):
     trader.strategy.get_signal.return_value = Signal.BULLISH
     account = make_account(allocations={"VTI": 50, "VOO": 50})

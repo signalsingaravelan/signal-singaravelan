@@ -50,9 +50,59 @@ from algo_trader.logging import get_logger
 from algo_trader.models import Signal, Severity
 from algo_trader.notifications import NotificationService
 
-from algo_trader.utils.config import MAX_RETRY_ATTEMPTS, RETRY_DELAY, RETRY_BACKOFF, S3_BUCKET_NAME, S3_REGION, S3_KEY_PREFIX
+from algo_trader.utils.config import (
+    MAX_RETRY_ATTEMPTS, RETRY_DELAY, RETRY_BACKOFF, S3_BUCKET_NAME, S3_REGION, S3_KEY_PREFIX,
+    SPLIT_CHECK_OVERLAP_DAYS, SPLIT_CHECK_TOLERANCE, SPLIT_MIN_RATIO_CHANGE,
+)
 from algo_trader.utils.decorators import retry
 from algo_trader.utils.secrets import get_secret_value
+
+PRICE_COLUMNS = ["Open", "High", "Low", "Close"]
+
+
+class SplitCheckError(Exception):
+    """Stored history and Massive.com data disagree in a way that is not a clean split."""
+
+
+def detect_split_ratio(stored: pd.DataFrame, fetched: pd.DataFrame,
+                       tolerance: float = SPLIT_CHECK_TOLERANCE,
+                       min_ratio_change: float = SPLIT_MIN_RATIO_CHANGE) -> float | None:
+    """Compare closes on dates present in both frames.
+
+    Returns None when the stored history still matches Massive.com's split-adjusted
+    data, or the split ratio (stored close / adjusted close, e.g. 2.0 for a 2:1 split)
+    when every overlapping day is off by the same clean factor. Raises SplitCheckError
+    when the comparison is impossible or inconclusive.
+    """
+    merged = stored[["Date", "Close"]].merge(
+        fetched[["Date", "Close"]], on="Date", suffixes=("_stored", "_fetched")
+    )
+    if merged.empty:
+        raise SplitCheckError("no overlapping dates between stored history and Massive.com data")
+
+    ratios = merged["Close_stored"] / merged["Close_fetched"]
+    if ((ratios - 1).abs() <= tolerance).all():
+        return None
+
+    ratio = float(ratios.median())
+    if not ((ratios / ratio - 1).abs() <= tolerance).all():
+        detail = ", ".join(f"{d.date()}: {r:.4f}" for d, r in zip(merged["Date"], ratios))
+        raise SplitCheckError(f"stored/Massive close ratios are inconsistent ({detail})")
+    if abs(ratio - 1) < min_ratio_change:
+        raise SplitCheckError(
+            f"stored closes differ from Massive.com by a factor of {ratio:.4f}, "
+            f"which is too small to be a split"
+        )
+    return ratio
+
+
+def rescale_history(df: pd.DataFrame, ratio: float) -> pd.DataFrame:
+    """Apply a split ratio to unadjusted history: prices / ratio, volume * ratio."""
+    df = df.copy()
+    df[PRICE_COLUMNS] = df[PRICE_COLUMNS] / ratio
+    df["Volume"] = (df["Volume"] * ratio).round().astype(int)
+    return df
+
 
 class TradingStrategy:
 
@@ -64,17 +114,19 @@ class TradingStrategy:
         self._bucket_initialized = False
 
     @retry(MAX_RETRY_ATTEMPTS, RETRY_DELAY, RETRY_BACKOFF)
-    def get_signal(self) -> Signal:
+    def get_signal(self, today: date | None = None) -> Signal:
         """Check market health using QQQ price and volume history.
 
         Computed once per run, independent of any trading account — the same
         market signal is applied to every configured account.
+
+        `today` defaults to the current US/Eastern date; pass a date to test.
         """
         try:
             self._initialize_bucket()
 
-            today = pd.Timestamp.now(tz='US/Eastern').date()
-            # today = date(2026, 9, 11) # override for testing purposes
+            if today is None:
+                today = pd.Timestamp.now(tz='US/Eastern').date()
 
             nyse = mcal.get_calendar('NYSE')
             schedule = nyse.schedule(today, today)
@@ -89,16 +141,10 @@ class TradingStrategy:
             csv_filename = "qqq-price-history.csv"
             df = self._load_csv_from_s3(csv_filename)
 
-            # Determine the latest completed trading session
-            recent_sessions = nyse.schedule(
-                start_date=pd.Timestamp.now(tz='US/Eastern').date() - pd.Timedelta(days=10),
-                end_date=pd.Timestamp.now(tz='US/Eastern').date()
-            )
-
-            # Exclude today if market is still open or hasn't opened yet
-            recent_sessions = recent_sessions[
-                recent_sessions.index.date < pd.Timestamp.now(tz='US/Eastern').date()
-            ]
+            # Determine the latest completed trading session (e.g. Friday on a Monday run).
+            # Today is excluded: the market is still open or hasn't opened yet.
+            recent_sessions = nyse.schedule(start_date=today - pd.Timedelta(days=10), end_date=today)
+            recent_sessions = recent_sessions[recent_sessions.index.date < today]
 
             latest_session = recent_sessions.index[-1].date()
             self.logger.info(f"Latest completed trading session: {latest_session}")
@@ -107,46 +153,45 @@ class TradingStrategy:
             last_date_in_df = df['Date'].iloc[-1].date()
             self.logger.info(f"Last date in price history: {last_date_in_df}")
 
-            # Fetch incremental data if the latest session is not in the DataFrame
+            # Fetch incremental data if the latest session is not in the DataFrame.
+            # The request starts a few stored rows back so those days can be compared
+            # with Massive.com's split-adjusted data to detect a split.
             if last_date_in_df < latest_session:
-                self.logger.info(f"Price history is stale — fetching latest data from Massive.com")
+                self.logger.info("Price history is stale — fetching latest data from Massive.com")
+
+                stored_overlap = df.tail(SPLIT_CHECK_OVERLAP_DAYS)
+                from_date = stored_overlap['Date'].iloc[0].strftime("%Y-%m-%d")
+                to_date = latest_session.strftime("%Y-%m-%d")
 
                 try:
-                    from_date = (last_date_in_df + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-                    to_date = latest_session.strftime("%Y-%m-%d")
-
-                    massive_api_key = get_secret_value("MASSIVE_API_KEY")
-                    if not massive_api_key:
-                        raise RuntimeError(
-                            "MASSIVE_API_KEY is missing from Secrets Manager; "
-                            "cannot backfill QQQ price history"
-                        )
-
-                    url = (
-                        f"https://api.massive.com/v2/aggs/ticker/QQQ/range/1/day"
-                        f"/{from_date}/{to_date}"
-                        f"?adjusted=true&apiKey={massive_api_key}"
-                    )
-                    response = requests.get(url, timeout=10)
-                    response.raise_for_status()
-                    data = response.json()
-
-                    results = data.get("results", [])
-                    if results:
-                        new_df = pd.DataFrame(results)
-                        # Massive fields: t (ms epoch), o, h, l, c, v
-                        new_df["Date"] = pd.to_datetime(new_df["t"], unit="ms", utc=True).dt.tz_convert("US/Eastern").dt.normalize().dt.tz_localize(None)
-                        new_df = new_df.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
-                        new_df = new_df[["Date", "Open", "High", "Low", "Close", "Volume"]]
-                        new_df["Volume"] = new_df["Volume"].round().astype(int)
-
-                        df = pd.concat([df, new_df], ignore_index=True).drop_duplicates(subset="Date")
-                        df = df.sort_values("Date").reset_index(drop=True)
-                        self.logger.info(f"Appended {len(new_df)} new row(s) from Massive.com")
-                    else:
-                        self.logger.info("No new rows returned from Massive.com")
+                    new_df = self._fetch_qqq_bars(from_date, to_date)
                 except Exception as e:
-                    self.logger.error(f"Failed to fetch incremental data from Massive.com: {e}")
+                    return self._halt(f"Failed to fetch QQQ data from Massive.com ({from_date} to {to_date}): {e}")
+
+                if new_df.empty:
+                    return self._halt(f"Massive.com returned no QQQ data for {from_date} to {to_date}")
+
+                last_fetched = new_df['Date'].iloc[-1].date()
+                if last_fetched < latest_session:
+                    return self._halt(
+                        f"Massive.com data ends at {last_fetched}; "
+                        f"latest completed session {latest_session} is missing"
+                    )
+
+                try:
+                    ratio = detect_split_ratio(stored_overlap, new_df)
+                except SplitCheckError as e:
+                    return self._halt(f"QQQ price history check failed: {e}")
+
+                if ratio is not None:
+                    df = self._rescale_for_split(df, new_df, ratio, csv_filename, today)
+                    if df is None:
+                        return Signal.HALT
+
+                df = pd.concat([df, new_df], ignore_index=True).drop_duplicates(subset="Date", keep="last")
+                df = df.sort_values("Date").reset_index(drop=True)
+                appended = int((new_df['Date'].dt.date > last_date_in_df).sum())
+                self.logger.info(f"Appended {appended} new row(s) from Massive.com")
 
             # Ideally the bot should run before market open.
             # If it runs after market open, this step removes the row for the current date.
@@ -327,6 +372,81 @@ class TradingStrategy:
             self.logger.error(f"Failed to get market signal: {e}")
             raise  # Re-raise the original exception
 
+    def _halt(self, reason: str) -> Signal:
+        """Notify that market data is unusable and return HALT so no account trades."""
+        message = f"Market Signal: {Signal.HALT.name} — {reason}. No trades placed."
+        self.logger.error(message)
+        self.notifications.send_notification("N/A", Severity.ERROR, message)
+        return Signal.HALT
+
+    @retry(MAX_RETRY_ATTEMPTS, RETRY_DELAY, RETRY_BACKOFF)
+    def _fetch_qqq_bars(self, from_date: str, to_date: str) -> pd.DataFrame:
+        """Fetch split-adjusted QQQ daily bars from Massive.com (both dates inclusive).
+
+        Returns an empty DataFrame when Massive.com has no bars for the range.
+        """
+        massive_api_key = get_secret_value("MASSIVE_API_KEY")
+        if not massive_api_key:
+            raise RuntimeError("MASSIVE_API_KEY is missing from Secrets Manager")
+
+        url = (
+            f"https://api.massive.com/v2/aggs/ticker/QQQ/range/1/day"
+            f"/{from_date}/{to_date}"
+            f"?adjusted=true&sort=asc&limit=50000&apiKey={massive_api_key}"
+        )
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+        results = response.json().get("results", [])
+
+        columns = ["Date", "Open", "High", "Low", "Close", "Volume"]
+        if not results:
+            return pd.DataFrame(columns=columns)
+
+        new_df = pd.DataFrame(results)
+        # Massive fields: t (ms epoch), o, h, l, c, v
+        new_df["Date"] = pd.to_datetime(new_df["t"], unit="ms", utc=True).dt.tz_convert("US/Eastern").dt.normalize().dt.tz_localize(None)
+        new_df = new_df.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
+        new_df = new_df[columns]
+        new_df["Volume"] = new_df["Volume"].round().astype(int)
+        return new_df.sort_values("Date").reset_index(drop=True)
+
+    def _rescale_for_split(self, df: pd.DataFrame, new_df: pd.DataFrame, ratio: float,
+                           csv_filename: str, today: date) -> pd.DataFrame | None:
+        """Back up the stored history, rescale it by the split ratio, and verify it now
+        matches Massive.com. Returns the rescaled history, or None after a HALT notification."""
+        stored_overlap = df.tail(SPLIT_CHECK_OVERLAP_DAYS)
+        sample = stored_overlap[["Date", "Close"]].merge(
+            new_df[["Date", "Close"]], on="Date", suffixes=("_stored", "_fetched")
+        ).iloc[-1]
+
+        backup_key = f"{csv_filename.removesuffix('.csv')}.pre-split-{today:%Y%m%d}.csv"
+        try:
+            backed_up = self._upload_dataframe_to_s3(df, backup_key)
+        except Exception as e:
+            self.logger.error(f"Backup upload raised: {e}")
+            backed_up = False
+        if not backed_up:
+            self._halt(f"QQQ split detected (ratio ≈ {ratio:.4f}) but backing up price history to {backup_key} failed")
+            return None
+
+        rescaled = rescale_history(df, ratio)
+        try:
+            residual = detect_split_ratio(rescaled.tail(SPLIT_CHECK_OVERLAP_DAYS), new_df)
+        except SplitCheckError as e:
+            residual = e
+        if residual is not None:
+            self._halt(f"QQQ price history still disagrees with Massive.com after rescaling by {ratio:.4f} ({residual})")
+            return None
+
+        message = (
+            f"QQQ split detected (ratio ≈ {ratio:.2f}, e.g. {sample['Date'].date()}: "
+            f"stored close {sample['Close_stored']:.2f} vs Massive {sample['Close_fetched']:.2f}). "
+            f"Price history rescaled; original backed up to s3://{self.bucket_name}/{backup_key}"
+        )
+        self.logger.warning(message)
+        self.notifications.send_notification("N/A", Severity.WARNING, message)
+        return rescaled
+
     def _initialize_bucket(self) -> None:
         """Initialize the shared market-data bucket on first use."""
         if self._bucket_initialized:
@@ -374,6 +494,17 @@ class TradingStrategy:
         except ClientError as e:
             self.logger.error(f"Failed to load CSV from S3 ({s3_key}): {e}")
             raise
+
+    @retry(MAX_RETRY_ATTEMPTS, RETRY_DELAY, RETRY_BACKOFF)
+    def _upload_dataframe_to_s3(self, df: pd.DataFrame, s3_key: str) -> bool:
+        """Upload a DataFrame to S3 as CSV without writing a local file."""
+        try:
+            self.s3.put_object(Bucket=self.bucket_name, Key=s3_key, Body=df.to_csv(index=False).encode("utf-8"))
+            self.logger.info(f"Uploaded {len(df)} rows to s3://{self.bucket_name}/{s3_key}")
+            return True
+        except ClientError as e:
+            self.logger.error(f"Failed to upload DataFrame to S3 ({s3_key}): {e}")
+            return False
 
     @retry(MAX_RETRY_ATTEMPTS, RETRY_DELAY, RETRY_BACKOFF)
     def _upload_file_to_s3(self, local_file_path: str, s3_key: str) -> bool:

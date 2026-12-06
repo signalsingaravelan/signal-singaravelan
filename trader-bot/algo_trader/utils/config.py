@@ -7,6 +7,11 @@ ACCOUNTS_CONFIG_PATH = "accounts.yaml"
 CASH_BUFFER = 5.0          # Cash held back from each account's buys, for price moves before fill
 MIN_ORDER_AMOUNT = 1.0     # Alpaca's minimum notional order size
 
+# QQQ Split Check Configuration
+SPLIT_CHECK_OVERLAP_DAYS = 5      # Stored rows re-fetched from Massive.com to verify history still matches
+SPLIT_CHECK_TOLERANCE = 0.02      # Max relative close difference treated as "same price"
+SPLIT_MIN_RATIO_CHANGE = 0.15     # A consistent mismatch smaller than this is bad data, not a split
+
 # Retry Configuration
 MAX_RETRY_ATTEMPTS = 3
 RETRY_DELAY = 2

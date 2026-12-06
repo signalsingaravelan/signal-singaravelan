@@ -32,6 +32,10 @@ class Trader:
                 self.logger.info("Market is closed - no trading action taken")
                 return
 
+            if signal == Signal.HALT:
+                self.logger.info("Trading halted - no trading action taken")
+                return
+
             accounts = get_enabled_accounts()
             if not accounts:
                 self.logger.warning("No enabled accounts configured - nothing to trade")
