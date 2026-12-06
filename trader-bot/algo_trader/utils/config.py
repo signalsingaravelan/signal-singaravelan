@@ -4,7 +4,7 @@
 ACCOUNTS_CONFIG_PATH = "accounts.yaml"
 
 # Trading Configuration
-MIN_CASH_THRESHOLD = 5.0   # Minimum cash required to place a trade
+CASH_BUFFER = 5.0          # Cash held back from each account's buys, for price moves before fill
 MIN_ORDER_AMOUNT = 1.0     # Alpaca's minimum notional order size
 
 # Retry Configuration

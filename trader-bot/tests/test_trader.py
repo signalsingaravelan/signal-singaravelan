@@ -50,7 +50,7 @@ def test_bullish_signal_buys_per_account_allocation(trader):
     mock_client.get_cash.return_value = 1000.0
     mock_client.get_positions.return_value = {}
     mock_client.submit_notional_buy.return_value = MagicMock(id="order-1")
-    mock_client.get_price.return_value = 100.0
+    mock_client.get_price.return_value = 99.5
 
     with patch("algo_trader.core.trader.get_enabled_accounts", return_value=[account]), \
          patch("algo_trader.core.trader.AlpacaClient", return_value=mock_client):
@@ -58,23 +58,25 @@ def test_bullish_signal_buys_per_account_allocation(trader):
 
     assert mock_client.submit_notional_buy.call_count == 2
     calls = {c.args[0]: c.args[1] for c in mock_client.submit_notional_buy.call_args_list}
-    assert calls == {"VTI": 500.0, "VOO": 500.0}
+    # $1000 cash - $5 buffer = $995 investable, split 50/50
+    assert calls == {"VTI": 497.5, "VOO": 497.5}
     mock_client.wait_for_fill.assert_not_called()
 
     logged = {c.args[0].symbol: c.args[0] for c in trader.trade_logger.log_trade.call_args_list}
     assert logged.keys() == {"VTI", "VOO"}
     for trade in logged.values():
-        assert trade.dollar_amount == 500.0  # exact, it's what we requested
-        assert trade.shares == 5.0            # estimated from the $100 mock quote
+        assert trade.dollar_amount == 497.5  # exact, it's what we requested
+        assert trade.shares == 5.0            # estimated from the $99.50 mock quote
         assert trade.order_id == "order-1"
 
 
-def test_bullish_signal_skips_when_cash_below_threshold(trader):
+@pytest.mark.parametrize("cash", [1.0, 5.0, 5.5, 5.99])
+def test_bullish_signal_skips_when_cash_after_buffer_below_minimum_order(trader, cash):
     trader.strategy.get_signal.return_value = Signal.BULLISH
     account = make_account()
 
     mock_client = MagicMock()
-    mock_client.get_cash.return_value = 1.0  # below MIN_CASH_THRESHOLD
+    mock_client.get_cash.return_value = cash  # cash - $5 buffer < $1 minimum order
     mock_client.get_positions.return_value = {}
 
     with patch("algo_trader.core.trader.get_enabled_accounts", return_value=[account]), \
@@ -82,6 +84,25 @@ def test_bullish_signal_skips_when_cash_below_threshold(trader):
         trader.execute_trade()
 
     mock_client.submit_notional_buy.assert_not_called()
+    warnings = [c.args[0] for c in trader.logger.warning.call_args_list]
+    assert any("Insufficient cash for purchase" in w for w in warnings)
+
+
+def test_bullish_signal_buys_when_cash_just_covers_buffer_plus_minimum(trader):
+    trader.strategy.get_signal.return_value = Signal.BULLISH
+    account = make_account()
+
+    mock_client = MagicMock()
+    mock_client.get_cash.return_value = 7.0
+    mock_client.get_positions.return_value = {}
+    mock_client.submit_notional_buy.return_value = MagicMock(id="order-x")
+    mock_client.get_price.return_value = 100.0
+
+    with patch("algo_trader.core.trader.get_enabled_accounts", return_value=[account]), \
+         patch("algo_trader.core.trader.AlpacaClient", return_value=mock_client):
+        trader.execute_trade()
+
+    mock_client.submit_notional_buy.assert_called_once_with("TQQQ", 2.0)
 
 
 def test_bearish_signal_closes_every_open_position(trader):

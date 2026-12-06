@@ -2,12 +2,12 @@
 
 from algo_trader.clients import AlpacaClient, OrderRejectionError
 from algo_trader.config import AccountConfig, get_enabled_accounts
-from algo_trader.core.portfolio import plan_buy, plan_sell_all
+from algo_trader.core.portfolio import investable_cash, plan_buy, plan_sell_all
 from algo_trader.core.strategy import TradingStrategy
 from algo_trader.logging import TradeLogger, get_logger
 from algo_trader.models import Trade, Signal, Severity
 from algo_trader.notifications import NotificationService
-from algo_trader.utils.config import MIN_CASH_THRESHOLD, MIN_ORDER_AMOUNT
+from algo_trader.utils.config import CASH_BUFFER, MIN_ORDER_AMOUNT
 
 
 class Trader:
@@ -76,11 +76,17 @@ class Trader:
         this runs before market open, so day market orders simply queue until the
         exchange opens and there's nothing to wait for yet.
         """
-        if cash <= MIN_CASH_THRESHOLD:
-            self.logger.warning(f"[{account.name}] Insufficient cash for purchase.")
+        investable = investable_cash(cash, CASH_BUFFER)
+        if investable < MIN_ORDER_AMOUNT:
+            self.logger.warning(
+                f"[{account.name}] Insufficient cash for purchase (cash ${cash:,.2f}, ${CASH_BUFFER:,.2f} buffer)."
+            )
             return
 
-        buy_plan = plan_buy(cash, account.allocations, MIN_ORDER_AMOUNT)
+        self.logger.info(
+            f"[{account.name}] Investable (after ${CASH_BUFFER:,.2f} buffer): ${investable:,.2f}"
+        )
+        buy_plan = plan_buy(cash, account.allocations, MIN_ORDER_AMOUNT, CASH_BUFFER)
         if not buy_plan:
             self.logger.warning(f"[{account.name}] No ticker allocation met the minimum order amount.")
             return
