@@ -60,6 +60,18 @@ from algo_trader.utils.secrets import get_secret_value
 PRICE_COLUMNS = ["Open", "High", "Low", "Close"]
 
 
+def bar_dates(timestamps_ms: pd.Series) -> pd.Series:
+    """Session dates for Massive.com daily bars, as naive midnight timestamps.
+
+    Massive stamps a daily bar at midnight US/Eastern of its session, but has been seen
+    to send a few hours early (2026-12-07's bar came as 02:00 UTC, i.e. 21:00 ET on
+    Sunday 2026-12-06). Shifting by 12 hours before truncating to the date maps any
+    stamp within ±12h of Eastern midnight to the right session.
+    """
+    eastern = pd.to_datetime(timestamps_ms, unit="ms", utc=True).dt.tz_convert("US/Eastern")
+    return (eastern + pd.Timedelta(hours=12)).dt.tz_localize(None).dt.normalize()
+
+
 class SplitCheckError(Exception):
     """Stored history and Massive.com data disagree in a way that is not a clean split."""
 
@@ -170,6 +182,17 @@ class TradingStrategy:
 
                 if new_df.empty:
                     return self._halt(f"Massive.com returned no QQQ data for {from_date} to {to_date}")
+
+                fetched_dates = new_df['Date'].dt.date
+                valid_sessions = set(nyse.schedule(
+                    start_date=fetched_dates.min(), end_date=fetched_dates.max()
+                ).index.date)
+                bad_dates = sorted({d for d in fetched_dates if d not in valid_sessions})
+                if bad_dates:
+                    return self._halt(
+                        "Massive.com returned QQQ bars for non-trading days: "
+                        + ", ".join(str(d) for d in bad_dates)
+                    )
 
                 last_fetched = new_df['Date'].iloc[-1].date()
                 if last_fetched < latest_session:
@@ -404,7 +427,7 @@ class TradingStrategy:
 
         new_df = pd.DataFrame(results)
         # Massive fields: t (ms epoch), o, h, l, c, v
-        new_df["Date"] = pd.to_datetime(new_df["t"], unit="ms", utc=True).dt.tz_convert("US/Eastern").dt.normalize().dt.tz_localize(None)
+        new_df["Date"] = bar_dates(new_df["t"])
         new_df = new_df.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
         new_df = new_df[columns]
         new_df["Volume"] = new_df["Volume"].round().astype(int)

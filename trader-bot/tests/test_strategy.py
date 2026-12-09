@@ -8,9 +8,11 @@ import pandas as pd
 import pandas_market_calendars as mcal
 import pytest
 
+from algo_trader.core import strategy as strategy_module
 from algo_trader.core.strategy import (
     SplitCheckError,
     TradingStrategy,
+    bar_dates,
     detect_split_ratio,
     rescale_history,
 )
@@ -100,6 +102,36 @@ def test_rescale_history_adjusts_prices_and_volume():
     assert out["Volume"].iloc[0] == 2_000_002
     assert out["Volume"].dtype.kind == "i"
     assert df["Close"].iloc[0] == 105.0  # input untouched
+
+
+# --- bar_dates / _fetch_qqq_bars ---------------------------------------------------------
+
+# Raw `t` values as Massive.com sent them on 2026-12-08.
+T_DEC_04 = 1796360400000  # 2026-12-04 05:00 UTC = midnight ET (the usual stamp)
+T_DEC_07 = 1796608800000  # 2026-12-07 02:00 UTC = 21:00 ET Sunday 12-06 (the early stamp)
+
+
+@pytest.mark.parametrize("t_ms, expected", [
+    (T_DEC_04, "2026-12-04"),
+    (T_DEC_07, "2026-12-07"),
+    (1781668800000, "2026-06-17"),  # summer: 04:00 UTC = midnight EDT
+])
+def test_bar_dates_snaps_to_session(t_ms, expected):
+    assert bar_dates(pd.Series([t_ms])).iloc[0] == pd.Timestamp(expected)
+
+
+def test_fetch_qqq_bars_dates_early_stamped_bar_correctly(monkeypatch):
+    response = MagicMock()
+    response.json.return_value = {"results": [
+        {"t": T_DEC_04, "o": 660.0, "h": 661.0, "l": 650.0, "c": 654.41, "v": 53360591.9},
+        {"t": T_DEC_07, "o": 650.0, "h": 652.0, "l": 640.0, "c": 644.16, "v": 39523934.5},
+    ]}
+    monkeypatch.setattr(strategy_module, "get_secret_value", lambda name: "key")
+    monkeypatch.setattr(strategy_module.requests, "get", MagicMock(return_value=response))
+
+    df = TradingStrategy.__new__(TradingStrategy)._fetch_qqq_bars("2026-12-04", "2026-12-07")
+
+    assert df["Date"].dt.strftime("%Y-%m-%d").tolist() == ["2026-12-04", "2026-12-07"]
 
 
 # --- get_signal flow ---------------------------------------------------------------------
@@ -214,6 +246,13 @@ def test_missing_latest_session_halts(strategy):
     stored = make_history(THURSDAY)
     signal = run(strategy, stored, fetched_bars(stored, extra_dates=()))
     assert_halted(strategy, signal, "latest completed session 2026-12-04 is missing")
+
+
+def test_non_trading_day_bar_halts(strategy):
+    stored = make_history(THURSDAY)
+    sunday = date(2026, 12, 6)
+    signal = run(strategy, stored, fetched_bars(stored, extra_dates=(FRIDAY, sunday)))
+    assert_halted(strategy, signal, "non-trading days: 2026-12-06")
 
 
 def test_inconsistent_mismatch_halts(strategy):
